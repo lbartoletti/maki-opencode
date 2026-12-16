@@ -1,12 +1,35 @@
 -- maki-opencode: hand a task to the OpenCode CLI (`opencode run`) and return
 -- its answer. The free OpenCode models (opencode/*-free) only answer requests
--- that come from OpenCode itself; the gateway refuses other clients with 403,
--- so this plugin drives the opencode binary instead of calling the API.
+-- that come from OpenCode itself; the gateway refuses other clients
+-- (FreeUsageLimitError), so this plugin drives the opencode binary instead of
+-- calling the API.
 
 local DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free"
 local DEFAULT_TIMEOUT_S = 900
 local SLICE_MS = 30000
 local MAX_OUTPUT_BYTES = 60000
+
+-- The package directory, from this file's chunk name (plugin/<file>.lua).
+local function package_root()
+  local source = debug.info(1, "s")
+  source = source:match('^%[string "(.-)"%]$') or source:gsub("^[=@]", "")
+  local dir = maki.fs.dirname(source)
+  return dir and maki.fs.dirname(dir)
+end
+
+-- opencode/agents/review.md defines the read-only `review` agent.
+local ROOT = package_root()
+local CONFIG_DIR = ROOT and maki.fs.joinpath(ROOT, "opencode")
+
+-- The user's maki-wide instructions, which opencode does not read on its own
+-- (it reads the project's AGENTS.md and the skills in ~/.claude/skills).
+local function global_instructions()
+  local path = maki.fs.joinpath(maki.env.config_dir(), "AGENTS.md")
+  local text = maki.fs.read(path)
+  if type(text) == "string" and text:match("%S") then
+    return path, text
+  end
+end
 
 local function short(s, n)
   s = tostring(s or ""):gsub("%s+", " ")
@@ -88,8 +111,8 @@ maki.api.register_tool({
 Use it to get a second opinion or offload work to the free OpenCode models, which only answer through OpenCode:
 opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, opencode/big-pickle, opencode/mimo-v2.6-flash-free, opencode/flint-v1.1-free, opencode/hy4-flash-free, opencode/nemotron-3.5-lightning-free. `opencode models` prints the current list; free models come and go.
 
-- agent "plan" (default) cannot edit files but can still run shell commands; agent "build" edits files and runs commands without asking, outside maki's permission prompts.
-- The prompt must be self-contained: OpenCode does not see this conversation.
+- agent "review" (default) only reads, globs and greps files: no edits, no shell, no network, no subagents. Agent "plan" cannot edit files but can still run shell commands. Agent "build" edits files and runs commands without asking, outside maki's permission prompts.
+- The prompt must be self-contained: OpenCode does not see this conversation. It reads the AGENTS.md of the working directory and its parents; a new session also gets the user's ~/.config/maki/AGENTS.md prepended unless instructions is false.
 - Some free models log or train on prompts (see opencode.ai/docs/console/models): send no secrets.]],
   schema = {
     type = "object",
@@ -98,8 +121,12 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
       model = { type = "string", description = "provider/model, default " .. DEFAULT_MODEL },
       agent = {
         type = "string",
-        enum = { "plan", "build" },
-        description = "plan: no file edits (default); build: may edit files and run commands",
+        enum = { "review", "plan", "build" },
+        description = "review: read-only, no shell (default); plan: no file edits but shell; build: edits and shell",
+      },
+      instructions = {
+        type = "boolean",
+        description = "Prepend the user's maki AGENTS.md to a new session (default true)",
       },
       session = { type = "string", description = "OpenCode session id (ses_...) returned by an earlier call, to continue it" },
       cwd = { type = "string", description = "Working directory for OpenCode (default: maki's working directory)" },
@@ -112,7 +139,7 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
     local buf = maki.ui.buf()
     buf:line({
       { (input.model or DEFAULT_MODEL), "tool" },
-      { " " .. (input.agent or "plan") .. " ", "dim" },
+      { " " .. (input.agent or "review") .. " ", "dim" },
       { short(input.prompt, 80), "dim" },
     })
     return buf
@@ -123,17 +150,25 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
       return { llm_output = "error: prompt is required", is_error = true }
     end
     local model = input.model or DEFAULT_MODEL
-    local agent = input.agent or "plan"
+    local agent = input.agent or "review"
+    local prompt = input.prompt
+    local new_session = not input.session or input.session == ""
+    if new_session and input.instructions ~= false then
+      local path, text = global_instructions()
+      if path then
+        prompt = "User instructions (" .. path .. "):\n\n" .. text .. "\n\n---\n\nTask:\n\n" .. prompt
+      end
+    end
     -- --standalone runs the server inside this process, so killing it on a
     -- timeout or a cancel also stops the shell commands it started; with the
     -- shared background service they kept running.
     local argv = { "opencode", "run", "--standalone", "--format", "json", "--archived", "-m", model, "--agent", agent }
-    if input.session and input.session ~= "" then
+    if not new_session then
       argv[#argv + 1] = "-s"
       argv[#argv + 1] = input.session
     end
     argv[#argv + 1] = "--"
-    argv[#argv + 1] = input.prompt
+    argv[#argv + 1] = prompt
 
     local run = {
       model = model,
@@ -147,6 +182,7 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
     }
     local id, err = maki.fn.jobstart(argv, {
       cwd = input.cwd,
+      env = CONFIG_DIR and { OPENCODE_CONFIG_DIR = CONFIG_DIR } or nil,
       tail = 0,
       on_stdout = function(_, line)
         if line ~= "" then
