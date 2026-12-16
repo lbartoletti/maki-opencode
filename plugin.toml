@@ -1,4 +1,11 @@
 min_maki_version = "0.7.0"
+providers = ["opencode-cli"]
 
+# run starts opencode and the proxy; net reaches the proxy on loopback;
+# fs_read locates the package, the state directory and maki's working
+# directory.
 [permissions]
 run = true
+net = true
+fs_read = true
+net_hosts = ["127.0.0.1"]

@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Loopback proxy that serves maki's OpenAI chat requests with `opencode run`.
+
+OpenCode's free models answer only requests made by OpenCode, so this proxy
+does not call a model API: each chat request becomes one `opencode run`
+turn, and OpenCode's agent answers with its own tools in the working
+directory maki sends. maki's tools are never called; the answer comes back
+as plain assistant text, with OpenCode's tool calls shown as reasoning.
+
+Conversation state lives in OpenCode sessions. The proxy maps a hash of the
+conversation maki sends (user and assistant text, oldest first) to the
+OpenCode session that produced it, so the next request continues that
+session with only the new user text. A request whose history it does not
+know (another model answered earlier, maki compacted, the map was lost)
+starts a new session with the transcript as context.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+OPENCODE = os.environ.get("MAKI_OPENCODE_BIN", "opencode")
+# The package's opencode config: agents/review.md, the read-only agent that
+# maki's plan mode selects.
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "opencode")
+DEFAULT_PROVIDER = "opencode"
+KEEPALIVE_S = 10
+MODELS_TTL_S = 600
+MAP_LIMIT = 2000
+PLAN_MARKER = "Plan mode ACTIVE"
+PLAN_END_MARKER = "Plan mode ended"
+MAKI_BLOCKS = re.compile(r"<(context-update|system-reminder)>.*?</\1>", re.S)
+INSTRUCTION_BLOCK = re.compile(
+    r"^(?:Project|Global) instructions \([^\n]*\):\n.*?(?=^(?:Project|Global) instructions \(|^Memory tags \(|\Z)",
+    re.M | re.S,
+)
+
+state_lock = threading.Lock()
+models_cache = {"at": 0.0, "ids": []}
+
+
+def log(msg):
+    print(f"maki-opencode proxy: {msg}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- messages
+
+
+def text_of(content):
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content:
+        if isinstance(part, dict):
+            if part.get("type") == "text":
+                parts.append(part.get("text", ""))
+            elif part.get("type") in ("image_url", "input_image"):
+                parts.append("[image omitted]")
+    return "\n".join(parts)
+
+
+def strip_maki_blocks(text):
+    return MAKI_BLOCKS.sub("", text).strip()
+
+
+def conversation(messages):
+    """The user and assistant turns as (role, text), without maki's reminders."""
+    turns = []
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        text = strip_maki_blocks(text_of(msg.get("content")))
+        if role == "assistant" and msg.get("tool_calls"):
+            calls = ", ".join(c.get("function", {}).get("name", "?") for c in msg["tool_calls"])
+            text = (text + f"\n[called tools: {calls}]").strip()
+        if role == "tool":
+            role, text = "user", f"[tool result]\n{text}"
+        if text:
+            turns.append((role, text))
+    return turns
+
+
+def history_key(turns):
+    h = hashlib.sha256()
+    for role, text in turns:
+        h.update(role.encode())
+        h.update(b"\0")
+        h.update(text.strip().encode())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def split_new(turns):
+    """History up to the last assistant turn, and the user text after it."""
+    last = max((i for i, (role, _) in enumerate(turns) if role == "assistant"), default=-1)
+    return turns[: last + 1], "\n\n".join(text for _, text in turns[last + 1 :])
+
+
+def maki_instructions(messages):
+    """The project and global instruction blocks of maki's system prompt.
+
+    maki quotes each AGENTS.md it loaded under a header such as
+    "Project instructions (/path/AGENTS.md):". A new opencode session gets
+    them first, so it follows the same rules as maki in that project.
+    """
+    system = "\n".join(text_of(m.get("content")) for m in messages if m.get("role") in ("system", "developer"))
+    blocks = [m.group(0).strip() for m in INSTRUCTION_BLOCK.finditer(system)]
+    if not blocks:
+        return ""
+    return "Instructions the user set for this project and for every project:\n\n" + "\n\n".join(blocks)
+
+
+def wants_plan(messages):
+    """Whether maki is in plan mode: its last mode reminder says so.
+
+    maki adds the plan reminder as a user message when plan mode starts and
+    "Plan mode ended" when it stops; both stay in the history.
+    """
+    plan = False
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            continue
+        text = text_of(msg.get("content"))
+        start, end = text.rfind(PLAN_MARKER), text.rfind(PLAN_END_MARKER)
+        if start > end:
+            plan = True
+        elif end > start:
+            plan = False
+    return plan
+
+
+# ---------------------------------------------------------------- session map
+
+
+class SessionMap:
+    def __init__(self, path):
+        self.path = path
+        self.map = {}
+        if path and os.path.exists(path):
+            try:
+                with open(path) as f:
+                    self.map = json.load(f)
+            except (OSError, ValueError) as err:
+                log(f"ignoring unreadable session map {path}: {err}")
+
+    def get(self, key):
+        with state_lock:
+            return self.map.get(key)
+
+    def put(self, key, session):
+        with state_lock:
+            self.map[key] = session
+            if len(self.map) > MAP_LIMIT:
+                for old in list(self.map)[: len(self.map) - MAP_LIMIT]:
+                    del self.map[old]
+            if self.path:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.map, f)
+                os.replace(tmp, self.path)
+
+
+# ---------------------------------------------------------------- opencode
+
+
+def opencode_model(model):
+    return model if "/" in model else f"{DEFAULT_PROVIDER}/{model}"
+
+
+def list_models():
+    now = time.time()
+    if now - models_cache["at"] < MODELS_TTL_S and models_cache["ids"]:
+        return models_cache["ids"]
+    try:
+        out = subprocess.run([OPENCODE, "models"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired) as err:
+        log(f"opencode models failed: {err}")
+        return models_cache["ids"]
+    ids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or " " in line:
+            continue
+        prefix = DEFAULT_PROVIDER + "/"
+        ids.append(line[len(prefix) :] if line.startswith(prefix) else line)
+    models_cache.update(at=now, ids=ids)
+    return ids
+
+
+# Runs in its own session next to each opencode run. It blocks on a pipe whose
+# write end only the proxy holds; when the proxy exits, even by SIGKILL with
+# maki, the pipe closes and the reaper kills opencode's process group.
+REAPER = (
+    "import os, signal, sys\n"
+    "sys.stdin.buffer.read()\n"
+    "try:\n"
+    "    os.killpg(int(sys.argv[1]), signal.SIGKILL)\n"
+    "except OSError:\n"
+    "    pass\n"
+)
+
+
+def start_run(model, agent, prompt, session, cwd):
+    argv = [OPENCODE, "run", "--standalone", "--format", "json", "--archived", "-m", model, "--agent", agent]
+    if session:
+        argv += ["-s", session]
+    argv += ["--", prompt]
+    errlog = tempfile.TemporaryFile(mode="w+")
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd if cwd and os.path.isdir(cwd) else None,
+        env=dict(os.environ, OPENCODE_CONFIG_DIR=CONFIG_DIR),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=errlog,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+    proc.errlog = errlog
+    proc.reaper = subprocess.Popen(
+        [sys.executable, "-c", REAPER, str(proc.pid)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return proc
+
+
+def stderr_tail(proc, n=800):
+    proc.errlog.seek(0)
+    return proc.errlog.read().strip()[-n:]
+
+
+def kill(proc):
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+    proc.wait()
+    proc.stdout.close()
+    proc.reaper.stdin.close()
+    proc.reaper.wait()
+    proc.errlog.close()
+
+
+def tool_line(part):
+    state = part.get("state") or {}
+    inp = state.get("input") or {}
+    target = inp.get("path") or inp.get("filePath") or inp.get("command") or inp.get("pattern") or inp.get("url") or ""
+    target = re.sub(r"\s+", " ", str(target))[:160]
+    return f"[opencode {part.get('tool')}] {target} ({state.get('status')})\n"
+
+
+def events(proc):
+    """Yield ('text'|'tool'|'usage'|'error'|'session', value) from opencode's JSON lines."""
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            yield "raw", line
+            continue
+        kind = ev.get("type")
+        if kind == "error":
+            err = ev.get("error") or {}
+            yield "error", (err.get("type") or "error", err.get("message") or json.dumps(err))
+            continue
+        if ev.get("sessionID"):
+            yield "session", ev["sessionID"]
+        part = ev.get("part") or {}
+        if kind == "text" and part.get("text"):
+            yield "text", part["text"]
+        elif kind == "reasoning" and part.get("text"):
+            yield "reasoning", part["text"]
+        elif kind == "tool_use":
+            yield "tool", tool_line(part)
+        elif kind == "step_finish" and isinstance(part.get("tokens"), dict):
+            yield "usage", part["tokens"]
+
+
+def error_status(kind):
+    if kind in ("provider.no-route", "ProviderModelNotFoundError"):
+        return 404
+    if "Limit" in kind or "RateLimit" in kind:
+        return 429
+    return 502
+
+
+# ---------------------------------------------------------------- HTTP
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    sessions = None
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error_json(self, status, message, kind="opencode_error"):
+        self.send_json(status, {"error": {"message": message, "type": kind, "code": status}})
+
+    def do_GET(self):
+        if self.path.rstrip("/").endswith("/models"):
+            data = [{"id": i, "object": "model", "owned_by": "opencode"} for i in list_models()]
+            self.send_json(200, {"object": "list", "data": data})
+        else:
+            self.send_error_json(404, "not found")
+
+    def do_POST(self):
+        if not self.path.rstrip("/").endswith("/chat/completions"):
+            self.send_error_json(404, "only /v1/chat/completions is served")
+            return
+        try:
+            length = int(self.headers.get("content-length") or 0)
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError as err:
+            self.send_error_json(400, f"bad JSON: {err}")
+            return
+        if os.environ.get("MAKI_OPENCODE_DUMP"):
+            with open(os.environ["MAKI_OPENCODE_DUMP"], "a") as f:
+                f.write(json.dumps(req) + "\n")
+
+        messages = req.get("messages") or []
+        turns = conversation(messages)
+        history, new_text = split_new(turns)
+        if not new_text:
+            self.send_error_json(400, "no user text after the last assistant turn")
+            return
+        session = self.sessions.get(history_key(history)) if history else None
+        prompt = new_text
+        if history and not session:
+            transcript = "\n\n".join(f"## {role}\n{text}" for role, text in history)
+            prompt = (
+                "Earlier conversation, for context (it took place before this session):\n\n"
+                f"{transcript}\n\n---\n\nNew message:\n\n{new_text}"
+            )
+        if not session:
+            instructions = maki_instructions(messages)
+            if instructions:
+                prompt = f"{instructions}\n\n---\n\n{prompt}"
+        model = opencode_model(req.get("model") or "deepseek-v4.1-flash-free")
+        agent = "review" if wants_plan(messages) else "build"
+        cwd = req.get("maki_cwd")
+        log(f"{model} agent={agent} session={session or 'new'} cwd={cwd}")
+
+        try:
+            proc = start_run(model, agent, prompt, session, cwd)
+        except OSError as err:
+            self.send_error_json(502, f"cannot start opencode: {err}")
+            return
+        # One request per connection: maki may drop it mid-turn.
+        self.close_connection = True
+        try:
+            self.relay(req, proc, turns)
+        except OSError:
+            pass  # the client went away; the watcher already logged it
+        finally:
+            kill(proc)
+
+    def relay(self, req, proc, turns):
+        stream = bool(req.get("stream"))
+        ev_iter = events(proc)
+        queue = []
+        session = None
+        # Hold the response until the first event, so an immediate failure
+        # (unknown model, refused request) reaches maki as an HTTP error.
+        # opencode reports an accepted turn at once (step_start), so headers
+        # and keepalives start before any long tool call.
+        for kind, value in ev_iter:
+            if kind == "error":
+                err_kind, message = value
+                self.send_error_json(error_status(err_kind), f"{err_kind}: {message}", err_kind)
+                return
+            queue.append((kind, value))
+            break
+        else:
+            proc.wait()
+            self.send_error_json(502, f"opencode exited with {proc.returncode} without output: {stderr_tail(proc)}")
+            return
+
+        cid = "chatcmpl-" + uuid.uuid4().hex
+        created = int(time.time())
+        model = req.get("model") or ""
+        text_parts, usage = [], {"input": 0, "output": 0, "reasoning": 0}
+        errors = []
+
+        if stream:
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("cache-control", "no-cache")
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+        lock = threading.Lock()
+        done = threading.Event()
+
+        def chunk(delta, finish=None, extra=None):
+            obj = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+            if extra:
+                obj.update(extra)
+            with lock:
+                self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+                self.wfile.flush()
+
+        def client_gone():
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
+        def keepalive():
+            # maki going away (Esc, exit) stops opencode; the main thread then
+            # sees EOF on opencode's output and cleans up.
+            ticks = 0
+            while not done.wait(1):
+                ticks += 1
+                try:
+                    if client_gone():
+                        raise BrokenPipeError
+                    if stream and ticks % KEEPALIVE_S == 0:
+                        with lock:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except OSError:
+                    log("client went away, stopping opencode")
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    return
+
+        if stream:
+            chunk({"role": "assistant", "content": ""})
+        threading.Thread(target=keepalive, daemon=True).start()
+
+        def handle(kind, value):
+            nonlocal session
+            if kind == "session":
+                session = value
+            elif kind == "text":
+                sep = "\n\n" if text_parts else ""
+                text_parts.append(value)
+                if stream:
+                    chunk({"content": sep + value})
+            elif kind in ("tool", "reasoning"):
+                if stream:
+                    chunk({"reasoning_content": value})
+            elif kind == "usage":
+                for k in usage:
+                    usage[k] += int(value.get(k) or 0)
+            elif kind == "error":
+                errors.append(f"{value[0]}: {value[1]}")
+            elif kind == "raw":
+                log(f"opencode: {value[:300]}")
+
+        try:
+            for kind, value in queue:
+                handle(kind, value)
+            for kind, value in ev_iter:
+                handle(kind, value)
+            proc.wait()
+        finally:
+            done.set()
+
+        if errors:
+            note = "\n\n[opencode error] " + "; ".join(errors)
+            text_parts.append(note)
+            if stream:
+                chunk({"content": note})
+        answer = "\n\n".join(text_parts)
+        if session:
+            self.sessions.put(history_key(turns + [("assistant", answer)]), session)
+
+        usage_obj = {
+            "prompt_tokens": usage["input"],
+            "completion_tokens": usage["output"] + usage["reasoning"],
+            "total_tokens": usage["input"] + usage["output"] + usage["reasoning"],
+        }
+        if stream:
+            chunk({}, finish="stop")
+            chunk({}, extra={"choices": [], "usage": usage_obj})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        else:
+            self.send_json(
+                200,
+                {
+                    "id": cid,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}
+                    ],
+                    "usage": usage_obj,
+                },
+            )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--port", type=int, default=51124)
+    ap.add_argument("--state", help="file that keeps the conversation to session map")
+    args = ap.parse_args()
+    Handler.sessions = SessionMap(args.state)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as err:
+        log(f"port {args.port} is taken ({err}); another maki serves it")
+        return 0
+    server.daemon_threads = True
+    log(f"listening on 127.0.0.1:{args.port}")
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
