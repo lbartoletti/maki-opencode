@@ -13,12 +13,18 @@ OpenCode session that produced it, so the next request continues that
 session with only the new user text. A request whose history it does not
 know (another model answered earlier, maki compacted, the map was lost)
 starts a new session with the transcript as context.
+
+Every maki on the machine starts this proxy. The first one binds the port and
+serves all of them; the others wait and one of them takes the port over when
+the maki that holds it exits.
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import queue
 import re
 import select
 import signal
@@ -37,6 +43,8 @@ OPENCODE = os.environ.get("MAKI_OPENCODE_BIN", "opencode")
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "opencode")
 DEFAULT_PROVIDER = "opencode"
 KEEPALIVE_S = 10
+BIND_RETRY_S = 2
+HOLD_S = 5
 MODELS_TTL_S = 600
 MAP_LIMIT = 2000
 PLAN_MARKER = "Plan mode ACTIVE"
@@ -53,9 +61,6 @@ models_cache = {"at": 0.0, "ids": []}
 
 def log(msg):
     print(f"maki-opencode proxy: {msg}", file=sys.stderr, flush=True)
-
-
-# ---------------------------------------------------------------- messages
 
 
 def text_of(content):
@@ -144,9 +149,6 @@ def wants_plan(messages):
     return plan
 
 
-# ---------------------------------------------------------------- session map
-
-
 class SessionMap:
     def __init__(self, path):
         self.path = path
@@ -173,9 +175,6 @@ class SessionMap:
                 with open(tmp, "w") as f:
                     json.dump(self.map, f)
                 os.replace(tmp, self.path)
-
-
-# ---------------------------------------------------------------- opencode
 
 
 def opencode_model(model):
@@ -233,6 +232,9 @@ def start_run(model, agent, prompt, session, cwd):
         start_new_session=True,
     )
     proc.errlog = errlog
+    proc.events = queue.Queue()
+    proc.pump = threading.Thread(target=pump, args=(proc,), daemon=True)
+    proc.pump.start()
     proc.reaper = subprocess.Popen(
         [sys.executable, "-c", REAPER, str(proc.pid)],
         stdin=subprocess.PIPE,
@@ -241,6 +243,13 @@ def start_run(model, agent, prompt, session, cwd):
         start_new_session=True,
     )
     return proc
+
+
+def pump(proc):
+    """Move opencode's events to proc.events, then None once it exits."""
+    for item in events(proc):
+        proc.events.put(item)
+    proc.events.put(None)
 
 
 def stderr_tail(proc, n=800):
@@ -255,6 +264,7 @@ def kill(proc):
         except (ProcessLookupError, PermissionError):
             proc.kill()
     proc.wait()
+    proc.pump.join(timeout=5)
     proc.stdout.close()
     proc.reaper.stdin.close()
     proc.reaper.wait()
@@ -270,7 +280,11 @@ def tool_line(part):
 
 
 def events(proc):
-    """Yield ('text'|'tool'|'usage'|'error'|'session', value) from opencode's JSON lines."""
+    """Yield (kind, value) for each line `opencode run --format json` prints.
+
+    kind is session, text, tool, usage, error, or raw for a line that is not
+    JSON.
+    """
     for line in proc.stdout:
         line = line.strip()
         if not line:
@@ -290,8 +304,6 @@ def events(proc):
         part = ev.get("part") or {}
         if kind == "text" and part.get("text"):
             yield "text", part["text"]
-        elif kind == "reasoning" and part.get("text"):
-            yield "reasoning", part["text"]
         elif kind == "tool_use":
             yield "tool", tool_line(part)
         elif kind == "step_finish" and isinstance(part.get("tokens"), dict):
@@ -299,14 +311,20 @@ def events(proc):
 
 
 def error_status(kind):
-    if kind in ("provider.no-route", "ProviderModelNotFoundError"):
+    """HTTP status for an opencode error type.
+
+    The free tier's limit (provider.free-limit) covers every free model and
+    lasts longer than maki's retries, so it is reported as a client error that
+    maki does not retry. Other limits are reported as 429, which maki retries.
+    """
+    kind = kind.lower()
+    if kind == "provider.no-route":
         return 404
-    if "Limit" in kind or "RateLimit" in kind:
+    if kind == "provider.free-limit":
+        return 400
+    if "limit" in kind:
         return 429
     return 502
-
-
-# ---------------------------------------------------------------- HTTP
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -381,28 +399,37 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.relay(req, proc, turns)
         except OSError:
-            pass  # the client went away; the watcher already logged it
+            pass  # the client went away; kill() below stops opencode
         finally:
             kill(proc)
 
     def relay(self, req, proc, turns):
         stream = bool(req.get("stream"))
-        ev_iter = events(proc)
-        queue = []
+        # Hold the response until opencode prints text or a tool call, or for
+        # HOLD_S at most, so that an error it reports first (unknown model,
+        # usage limit) reaches maki as an HTTP error. A turn that only runs a
+        # long tool gets its headers and keepalives after HOLD_S.
+        early = []
         session = None
-        # Hold the response until the first event, so an immediate failure
-        # (unknown model, refused request) reaches maki as an HTTP error.
-        # opencode reports an accepted turn at once (step_start), so headers
-        # and keepalives start before any long tool call.
-        for kind, value in ev_iter:
+        exited = False
+        deadline = time.time() + HOLD_S
+        while True:
+            try:
+                item = proc.events.get(timeout=max(0.0, deadline - time.time()))
+            except queue.Empty:
+                break
+            if item is None:
+                exited = True
+                break
+            kind, value = item
             if kind == "error":
                 err_kind, message = value
                 self.send_error_json(error_status(err_kind), f"{err_kind}: {message}", err_kind)
                 return
-            queue.append((kind, value))
-            break
-        else:
-            proc.wait()
+            early.append(item)
+            if kind in ("text", "tool"):
+                break
+        if exited and proc.wait() != 0 and not any(kind in ("text", "tool") for kind, _ in early):
             self.send_error_json(502, f"opencode exited with {proc.returncode} without output: {stderr_tail(proc)}")
             return
 
@@ -454,9 +481,7 @@ class Handler(BaseHTTPRequestHandler):
                     if client_gone():
                         raise BrokenPipeError
                     if stream and ticks % KEEPALIVE_S == 0:
-                        with lock:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
+                        chunk({"content": ""})
                 except OSError:
                     log("client went away, stopping opencode")
                     try:
@@ -478,7 +503,7 @@ class Handler(BaseHTTPRequestHandler):
                 text_parts.append(value)
                 if stream:
                     chunk({"content": sep + value})
-            elif kind in ("tool", "reasoning"):
+            elif kind == "tool":
                 if stream:
                     chunk({"reasoning_content": value})
             elif kind == "usage":
@@ -490,10 +515,13 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"opencode: {value[:300]}")
 
         try:
-            for kind, value in queue:
+            for kind, value in early:
                 handle(kind, value)
-            for kind, value in ev_iter:
-                handle(kind, value)
+            while not exited:
+                item = proc.events.get()
+                if item is None:
+                    break
+                handle(*item)
             proc.wait()
         finally:
             done.set()
@@ -533,17 +561,30 @@ class Handler(BaseHTTPRequestHandler):
             )
 
 
+def bind(port):
+    """Bind 127.0.0.1:port, waiting while another proxy holds it."""
+    waiting = False
+    while True:
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        except OSError as err:
+            if err.errno != errno.EADDRINUSE:
+                raise
+            if not waiting:
+                log(f"port {port} is taken, another maki serves it; waiting to take it over")
+                waiting = True
+            time.sleep(BIND_RETRY_S)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=51124)
     ap.add_argument("--state", help="file that keeps the conversation to session map")
     args = ap.parse_args()
+    server = bind(args.port)
+    # Read the map once the port is ours: the proxy that held it before may
+    # have written to it.
     Handler.sessions = SessionMap(args.state)
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except OSError as err:
-        log(f"port {args.port} is taken ({err}); another maki serves it")
-        return 0
     server.daemon_threads = True
     log(f"listening on 127.0.0.1:{args.port}")
     server.serve_forever()

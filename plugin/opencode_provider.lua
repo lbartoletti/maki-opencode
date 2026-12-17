@@ -35,8 +35,8 @@ maki.provider.register({
   end,
 })
 
--- A second maki cannot bind the port, so its proxy exits and the first one
--- serves both.
+-- Every maki starts the proxy. The first one to bind the port serves all of
+-- them; the others wait and take the port over when that maki exits.
 local state = maki.fs.joinpath(maki.env.state_dir(), "maki-opencode-sessions.json")
 local root = package_root()
 local _, err = root and maki.fn.jobstart({

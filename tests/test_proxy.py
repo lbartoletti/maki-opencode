@@ -1,10 +1,13 @@
-"""Tests for proxy/opencode_proxy.py. Run: python3 -m unittest discover tests"""
+"""Tests for proxy/opencode_proxy.py. Run: python3 -m unittest discover -s tests"""
 
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -57,6 +60,11 @@ class Helpers(unittest.TestCase):
         self.assertEqual(history[-1], ("assistant", "done"))
         self.assertEqual(history[1], ("assistant", "[called tools: bash]"))
         self.assertEqual(new, "b\n\nc")
+
+    def test_images_are_replaced_by_a_marker(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        turns = proxy.conversation([user([{"type": "text", "text": "see"}, image])])
+        self.assertEqual(turns, [("user", "see\n[image omitted]")])
 
     def test_history_key_ignores_surrounding_whitespace_only(self):
         k = proxy.history_key
@@ -151,6 +159,56 @@ class Server(unittest.TestCase):
         self.assertEqual(caught.exception.code, 404)
         with caught.exception as err:
             self.assertIn("Model unavailable", err.read().decode())
+
+    def test_free_limit_after_step_start_is_an_http_error_maki_does_not_retry(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post({"model": "limited-free", "stream": True, "messages": [user("hi")]})
+        self.assertEqual(caught.exception.code, 400)
+        with caught.exception as err:
+            self.assertIn("provider.free-limit", err.read().decode())
+
+    def test_error_after_the_answer_is_appended_to_it(self):
+        _, body = self.post({"model": "late-error-free", "messages": [user("hi")]})
+        content = json.loads(body)["choices"][0]["message"]["content"]
+        self.assertTrue(content.startswith("echo: hi"))
+        self.assertIn("[opencode error] provider.free-limit", content)
+
+    def test_error_status_of_other_limits_is_429(self):
+        self.assertEqual(proxy.error_status("RateLimitError"), 429)
+        self.assertEqual(proxy.error_status("something.else"), 502)
+
+
+class PortTakeover(unittest.TestCase):
+    def test_waiting_proxy_serves_once_the_port_is_free(self):
+        holder = socket.socket()
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
+        script = os.path.join(os.path.dirname(HERE), "proxy", "opencode_proxy.py")
+        waiter = subprocess.Popen(
+            [sys.executable, script, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            self.assertIn("waiting to take it over", waiter.stderr.readline())
+            self.assertIsNone(waiter.poll())
+            holder.close()
+            deadline = time.time() + 3 * proxy.BIND_RETRY_S + 5
+            while True:
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:%d/v1/models" % port, timeout=30) as res:
+                        ids = [m["id"] for m in json.load(res)["data"]]
+                    break
+                except (urllib.error.URLError, ConnectionError):
+                    if time.time() > deadline:
+                        raise
+                    time.sleep(0.2)
+            self.assertEqual(ids, ["alpha-free", "beta-free", "other/gamma"])
+        finally:
+            holder.close()
+            waiter.kill()
+            waiter.wait()
+            waiter.stderr.close()
 
 
 
