@@ -58,7 +58,8 @@ local function fold(run, line)
     local st = part.state or {}
     local input = st.input or {}
     local target = input.path or input.filePath or input.command or input.pattern or input.url or ""
-    run.tools[#run.tools + 1] = string.format("%s %s [%s]", tostring(part.tool), short(target, 120), tostring(st.status))
+    run.tools[#run.tools + 1] =
+      string.format("%s %s [%s]", tostring(part.tool), short(target, 120), tostring(st.status))
   elseif ev.type == "step_finish" and type(part.tokens) == "table" then
     run.tokens_in = run.tokens_in + (tonumber(part.tokens.input) or 0)
     run.tokens_out = run.tokens_out + (tonumber(part.tokens.output) or 0)
@@ -128,9 +129,15 @@ opencode/deepseek-v4.1-flash-free (default) or opencode/muse-ember-1.1-free; `op
         type = "boolean",
         description = "Prepend the user's maki AGENTS.md to a new session (default true)",
       },
-      session = { type = "string", description = "OpenCode session id (ses_...) returned by an earlier call, to continue it" },
+      session = {
+        type = "string",
+        description = "OpenCode session id (ses_...) returned by an earlier call, to continue it",
+      },
       cwd = { type = "string", description = "Working directory for OpenCode (default: maki's working directory)" },
-      timeout_secs = { type = "integer", description = "Stop OpenCode after this many seconds (default " .. DEFAULT_TIMEOUT_S .. ")" },
+      timeout_secs = {
+        type = "integer",
+        description = "Stop OpenCode after this many seconds (default " .. DEFAULT_TIMEOUT_S .. ")",
+      },
     },
     required = { "prompt" },
   },
@@ -217,7 +224,10 @@ opencode/deepseek-v4.1-flash-free (default) or opencode/muse-ember-1.1-free; `op
       local remaining = deadline - now_ms()
       if remaining <= 0 then
         maki.fn.jobstop(id)
-        return { llm_output = report(run, "killed", "opencode was stopped after timeout_secs; any text above is partial"), is_error = true }
+        return {
+          llm_output = report(run, "killed", "opencode was stopped after timeout_secs; any text above is partial"),
+          is_error = true,
+        }
       end
       result = maki.fn.jobwait(id, math.min(SLICE_MS, remaining))
       if result then

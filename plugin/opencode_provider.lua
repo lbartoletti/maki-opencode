@@ -37,26 +37,32 @@ maki.provider.register({
 
 -- Every maki starts the proxy. The first one to bind the port serves all of
 -- them; the others wait and take the port over when that maki exits.
-local state = maki.fs.joinpath(maki.env.state_dir(), "maki-opencode-sessions.json")
-local root = package_root()
-local _, err = root and maki.fn.jobstart({
-  "python3",
-  maki.fs.joinpath(root, PROXY_SCRIPT),
-  "--port",
-  tostring(PORT),
-  "--state",
-  state,
-}, {
-  scope = "plugin",
-  on_stderr = function(_, line)
-    maki.log.info(line)
-  end,
-  on_exit = function(_, code)
-    if code ~= 0 then
-      maki.log.warn("maki-opencode: the proxy exited with code " .. tostring(code))
-    end
-  end,
-})
-if not root or err then
-  maki.log.error("maki-opencode: cannot start the proxy: " .. tostring(err or "package directory not found"))
+local function start_proxy()
+  local root = package_root()
+  if not root then
+    return nil, "package directory not found"
+  end
+  return maki.fn.jobstart({
+    "python3",
+    maki.fs.joinpath(root, PROXY_SCRIPT),
+    "--port",
+    tostring(PORT),
+    "--state",
+    maki.fs.joinpath(maki.env.state_dir(), "maki-opencode-sessions.json"),
+  }, {
+    scope = "plugin",
+    on_stderr = function(_, line)
+      maki.log.info(line)
+    end,
+    on_exit = function(_, code)
+      if code ~= 0 then
+        maki.log.warn("maki-opencode: the proxy exited with code " .. tostring(code))
+      end
+    end,
+  })
+end
+
+local job, err = start_proxy()
+if not job then
+  maki.log.error("maki-opencode: cannot start the proxy: " .. tostring(err))
 end
