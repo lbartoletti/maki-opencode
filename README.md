@@ -72,14 +72,16 @@ last command ends with the line `OK`. If it prints `Free usage limit reached`, s
 
 ### 2. Add the package to maki
 
-Clone or copy this repository, then declare it in `~/.config/maki/init.lua`,
-with the path of your copy:
+Declare the package in `~/.config/maki/init.lua`:
 
 ```lua
 maki.pack.add({
-  { src = "/path/to/maki-opencode", version = "main" },
-}, { confirm = false })
+  { src = "https://github.com/lbartoletti/maki-opencode", version = "main" },
+})
 ```
+
+maki installs it when it starts and asks you to confirm the source. A local
+clone works the same way, with its path as `src`.
 
 To use the provider, allow its models in the `maki.setup` call of the same
 file. Without this line maki refuses them with
@@ -175,7 +177,9 @@ apply to what OpenCode does.
 
 ### Without maki
 
-The tool runs the command below, which works the same from a shell:
+The tool runs the command below, which works the same from a shell.
+`/path/to/maki-opencode` is a clone of this repository; the copy maki
+installs is under `~/.local/share/maki/site/pack/core/maki-opencode/<commit>/`.
 
 ```sh
 cd /tmp/rev-1234 &&
@@ -343,3 +347,7 @@ OpenCode (`MAKI_OPENCODE_BIN`) and need no network or account. They cover
 streaming, session continuation, unknown history, plan mode, maki's
 instructions, error statuses, images and the port takeover. The Lua files
 have no automated test; they were checked by running maki with `maki -p`.
+
+## License
+
+MIT, see `LICENSE`.
