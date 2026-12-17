@@ -22,7 +22,7 @@ local ROOT = package_root()
 local CONFIG_DIR = ROOT and maki.fs.joinpath(ROOT, "opencode")
 
 -- The user's maki-wide instructions, which opencode does not read on its own
--- (it reads the project's AGENTS.md and the skills in ~/.claude/skills).
+-- (it reads the AGENTS.md of its working directory).
 local function global_instructions()
   local path = maki.fs.joinpath(maki.env.config_dir(), "AGENTS.md")
   local text = maki.fs.read(path)
@@ -109,10 +109,10 @@ maki.api.register_tool({
   description = [[Delegate a task to the OpenCode CLI (`opencode run`), which runs its own agent loop with its own tools in a working directory, and return its final answer, the tools it called and a session id.
 
 Use it to get a second opinion or offload work to the free OpenCode models, which only answer through OpenCode:
-opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, opencode/big-pickle, opencode/mimo-v2.6-flash-free, opencode/flint-v1.1-free, opencode/hy4-flash-free, opencode/nemotron-3.5-lightning-free. `opencode models` prints the current list; free models come and go.
+opencode/deepseek-v4.1-flash-free (default) or opencode/muse-ember-1.1-free; `opencode models` prints the others. OpenCode offers each free model for a limited time.
 
 - agent "review" (default) only reads, globs and greps files: no edits, no shell, no network, no subagents. Agent "plan" cannot edit files but can still run shell commands. Agent "build" edits files and runs commands without asking, outside maki's permission prompts.
-- The prompt must be self-contained: OpenCode does not see this conversation. It reads the AGENTS.md of the working directory and its parents; a new session also gets the user's ~/.config/maki/AGENTS.md prepended unless instructions is false.
+- The prompt must be self-contained: OpenCode does not see this conversation. It reads the AGENTS.md of the working directory; a new session also gets the user's ~/.config/maki/AGENTS.md prepended unless instructions is false.
 - Some free models log or train on prompts (see opencode.ai/docs/console/models): send no secrets.]],
   schema = {
     type = "object",
@@ -159,9 +159,10 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
         prompt = "User instructions (" .. path .. "):\n\n" .. text .. "\n\n---\n\nTask:\n\n" .. prompt
       end
     end
-    -- --standalone runs the server inside this process, so killing it on a
-    -- timeout or a cancel also stops the shell commands it started; with the
-    -- shared background service they kept running.
+    -- --standalone runs OpenCode's server inside this process, so killing the
+    -- process on a timeout or a cancel also stops the commands it started.
+    -- Without it, the run goes through the shared background service, which
+    -- keeps them running.
     local argv = { "opencode", "run", "--standalone", "--format", "json", "--archived", "-m", model, "--agent", agent }
     if not new_session then
       argv[#argv + 1] = "-s"
@@ -208,7 +209,8 @@ opencode/deepseek-v4.1-flash-free (default), opencode/muse-ember-1.1-free, openc
       maki.fn.jobstop(id)
     end)
 
-    -- Wait in slices: a single long jobwait is cut by the tool deadline.
+    -- jobwait returns nil when its own wait ends and the job still runs, so
+    -- wait in slices until the job exits or timeout_secs has passed.
     local deadline = now_ms() + (tonumber(input.timeout_secs) or DEFAULT_TIMEOUT_S) * 1000
     local result
     while true do
