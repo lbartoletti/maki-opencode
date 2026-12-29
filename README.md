@@ -306,8 +306,12 @@ prints the current ones. What happens to prompts depends on the model. From
 
 Big Pickle, Tidepool Alpha, Iceman and Flint may keep prompts and use them to
 improve the model, and NVIDIA logs the Nemotron models. Send no secrets to
-those models. The provider declares a 200,000-token window for every model,
-which maki uses to decide when to compact.
+those models. No window is configured by hand: the proxy reads each model's
+limit from models.dev and serves it as `context_length` in its `/models`
+listing, which maki uses to decide when to compact. The catalog is fetched at
+most once an hour. When a fetch fails, the last limits read stay in use, and a
+model without a known limit gets the provider's 200,000-token fallback.
+`MAKI_OPENCODE_MODELS_DEV_URL` overrides the source with another URL or a file.
 
 ## Troubleshooting
 

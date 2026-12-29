@@ -1,0 +1,13 @@
+{
+  "opencode": {
+    "models": {
+      "alpha-free": { "limit": { "context": 1048576, "output": 270000 } }
+    }
+  },
+  "other": {
+    "models": {
+      "alpha-free": { "limit": { "context": 999 } },
+      "gamma": { "limit": { "context": 65536 } }
+    }
+  }
+}

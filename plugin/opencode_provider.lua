@@ -22,11 +22,14 @@ maki.provider.register({
   base_url = "http://127.0.0.1:" .. PORT .. "/v1",
   default_model = "deepseek-v4.1-flash-free",
   family = "generic",
+  -- Fallback for a model the proxy cannot size (not in models.dev): maki
+  -- compacts early rather than past a window the server may not serve.
+  -- Sized models arrive through discovery instead, see the proxy's /models.
   context_window = 200000,
   max_output_tokens = false,
   docs = {
     features = "Runs `opencode run` for each turn; OpenCode's own agent and tools do the work",
-    discovery_note = "Models come from `opencode models`; ids of the opencode provider drop their `opencode/` prefix.",
+    discovery_note = "Models come from `opencode models`; ids of the opencode provider drop their `opencode/` prefix. The proxy serves each model's context window from models.dev as `context_length`.",
   },
   -- The proxy needs maki's working directory to start opencode there.
   build_body = function(_, body)

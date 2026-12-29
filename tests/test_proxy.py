@@ -11,11 +11,13 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "proxy"))
 os.environ["MAKI_OPENCODE_BIN"] = os.path.join(HERE, "fake_opencode.py")
+os.environ["MAKI_OPENCODE_MODELS_DEV_URL"] = os.path.join(HERE, "models_dev.json")
 
 import opencode_proxy as proxy  # noqa: E402
 
@@ -66,6 +68,46 @@ class Helpers(unittest.TestCase):
         turns = proxy.conversation([user([{"type": "text", "text": "see"}, image])])
         self.assertEqual(turns, [("user", "see\n[image omitted]")])
 
+    def test_limits_are_keyed_by_provider_and_skip_unusable_rows(self):
+        data = {
+            "opencode": {"models": {"a": {"limit": {"context": 10}}, "b": {"limit": {}}, "c": {}}},
+            "other": {"models": {"a": {"limit": {"context": 9}}, "d": {"limit": {"context": 0}}}},
+        }
+        self.assertEqual(proxy.parse_limits(data), {"opencode/a": 10, "other/a": 9})
+
+    def test_limits_refuse_another_catalog_shape(self):
+        for data in ([], {"opencode": {}}, {"opencode": {"models": {"a": None}}}):
+            with self.assertRaises(ValueError):
+                proxy.parse_limits(data)
+
+    def test_failed_refresh_keeps_the_last_windows(self):
+        self.addCleanup(proxy.limits_cache.update, at=0.0, windows={})
+        proxy.limits_cache.update(at=0.0, windows={"opencode/a": 10})
+        with mock.patch.dict(os.environ, MAKI_OPENCODE_MODELS_DEV_URL=os.path.join(HERE, "absent.json")):
+            self.assertEqual(proxy.model_windows(), {"opencode/a": 10})
+
+    def test_catalog_request_names_the_client(self):
+        agents = []
+
+        class Catalog(BaseHTTPRequestHandler):
+            def do_GET(self):
+                agents.append(self.headers["User-Agent"])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"opencode": {"models": {"a": {"limit": {"context": 10}}}}}')
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Catalog)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/" % server.server_address[1]
+        with mock.patch.dict(os.environ, MAKI_OPENCODE_MODELS_DEV_URL=url):
+            self.assertEqual(proxy.fetch_limits(), {"opencode/a": 10})
+        self.assertEqual(agents, [proxy.USER_AGENT])
+
     def test_history_key_ignores_surrounding_whitespace_only(self):
         k = proxy.history_key
         self.assertEqual(k([("user", "a"), ("assistant", "x\n")]), k([("user", "a"), ("assistant", "x")]))
@@ -79,6 +121,7 @@ class Server(unittest.TestCase):
         os.environ["FAKE_OPENCODE_LOG"] = self.log
         proxy.Handler.sessions = proxy.SessionMap(os.path.join(self.tmp.name, "map.json"))
         proxy.models_cache.update(at=0.0, ids=[])
+        proxy.limits_cache.update(at=0.0, windows={})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), proxy.Handler)
         self.url = "http://127.0.0.1:%d/v1" % self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -103,6 +146,11 @@ class Server(unittest.TestCase):
         with urllib.request.urlopen(self.url + "/models", timeout=30) as res:
             ids = [m["id"] for m in json.load(res)["data"]]
         self.assertEqual(ids, ["alpha-free", "beta-free", "other/gamma"])
+
+    def test_models_carry_the_catalog_context_window(self):
+        with urllib.request.urlopen(self.url + "/models", timeout=30) as res:
+            windows = {m["id"]: m.get("context_length") for m in json.load(res)["data"]}
+        self.assertEqual(windows, {"alpha-free": 1048576, "beta-free": None, "other/gamma": 65536})
 
     def test_stream_carries_text_tools_and_usage(self):
         status, body = self.post({"model": "alpha-free", "stream": True, "messages": [user("hello")]})

@@ -17,11 +17,17 @@ starts a new session with the transcript as context.
 Every maki on the machine starts this proxy. The first one binds the port and
 serves all of them; the others wait and one of them takes the port over when
 the maki that holds it exits.
+
+Its /models listing also carries each model's context window, read from
+models.dev (the catalog OpenCode itself uses), so maki compacts against the
+model's own limit with nothing to configure. A model the catalog does not
+list arrives without a window and takes the provider's fallback instead.
 """
 
 import argparse
 import errno
 import hashlib
+import http.client
 import json
 import os
 import queue
@@ -34,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -46,6 +53,10 @@ KEEPALIVE_S = 10
 BIND_RETRY_S = 2
 HOLD_S = 5
 MODELS_TTL_S = 600
+LIMITS_TTL_S = 3600
+MODELS_DEV_URL = "https://models.dev/api.json"
+# models.dev answers 403 to urllib's default User-Agent.
+USER_AGENT = "maki-opencode"
 MAP_LIMIT = 2000
 PLAN_MARKER = "Plan mode ACTIVE"
 PLAN_END_MARKER = "Plan mode ended"
@@ -57,6 +68,7 @@ INSTRUCTION_BLOCK = re.compile(
 
 state_lock = threading.Lock()
 models_cache = {"at": 0.0, "ids": []}
+limits_cache = {"at": 0.0, "windows": {}}
 
 
 def log(msg):
@@ -199,6 +211,57 @@ def list_models():
         ids.append(line[len(prefix) :] if line.startswith(prefix) else line)
     models_cache.update(at=now, ids=ids)
     return ids
+
+
+def parse_limits(data):
+    """`provider/model` -> context window, from a models.dev catalog payload.
+
+    The keys are the ids `opencode models` prints. A model without a positive
+    window is left out; a payload of another shape raises ValueError.
+    """
+    windows = {}
+    try:
+        for slug, provider in data.items():
+            for model_id, model in provider["models"].items():
+                window = model.get("limit", {}).get("context")
+                if isinstance(window, int) and window > 0:
+                    windows[f"{slug}/{model_id}"] = window
+    except (AttributeError, KeyError, TypeError) as err:
+        raise ValueError(f"unexpected catalog shape: {err!r}") from err
+    return windows
+
+
+def fetch_limits():
+    """The catalog's windows, or {} when it cannot be read.
+
+    MAKI_OPENCODE_MODELS_DEV_URL overrides the source (a local file path is
+    read as-is); the tests point it at a fixture so they need no network.
+    """
+    source = os.environ.get("MAKI_OPENCODE_MODELS_DEV_URL", MODELS_DEV_URL)
+    try:
+        if source.startswith(("http://", "https://")):
+            req = urllib.request.Request(source, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=10) as res:
+                return parse_limits(json.load(res))
+        with open(source) as f:
+            return parse_limits(json.load(f))
+    except (OSError, ValueError, http.client.HTTPException) as err:
+        log(f"models.dev limits failed: {err}")
+        return {}
+
+
+def model_windows():
+    """Cached catalog windows. A failed refresh keeps the stale map and
+    waits out the TTL before retrying, so a down catalog costs one slow
+    /models call an hour, not one per call."""
+    now = time.time()
+    if now - limits_cache["at"] < LIMITS_TTL_S:
+        return limits_cache["windows"]
+    windows = fetch_limits()
+    limits_cache["at"] = now
+    if windows:
+        limits_cache["windows"] = windows
+    return limits_cache["windows"]
 
 
 # Runs in its own session next to each opencode run. It blocks on a pipe whose
@@ -347,7 +410,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/").endswith("/models"):
-            data = [{"id": i, "object": "model", "owned_by": "opencode"} for i in list_models()]
+            windows = model_windows()
+            data = []
+            for i in list_models():
+                entry = {"id": i, "object": "model", "owned_by": "opencode"}
+                window = windows.get(opencode_model(i))
+                if window:
+                    entry["context_length"] = window
+                data.append(entry)
             self.send_json(200, {"object": "list", "data": data})
         else:
             self.send_error_json(404, "not found")
